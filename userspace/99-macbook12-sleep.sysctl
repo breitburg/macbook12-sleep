@@ -1,0 +1,3 @@
+# Reduce periodic CPU wakeups during idle and s2idle
+kernel.nmi_watchdog = 0
+vm.dirty_writeback_centisecs = 1500

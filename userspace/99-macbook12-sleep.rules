@@ -1,0 +1,16 @@
+# PCI runtime PM policy for MacBook10,1
+
+# Keep runtime PM off ("on") for Apple NVMe (106b:2001/2003/2005) and RP01 (0000:00:1c.0).
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x106b", ATTR{device}=="0x2001|0x2003|0x2005", ATTR{power/control}="on", GOTO="mb12_pm_end"
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:00:1c.0", ATTR{power/control}="on", GOTO="mb12_pm_end"
+
+# Keep runtime PM off ("on") for Broadcom Wi-Fi (0000:02:00.0, 14e4:43a3/43ba) and RP09 (0000:00:1d.0)
+# so driverless unload/reload does not runtime-suspend RP09.
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:00:1d.0", ATTR{power/control}="on", GOTO="mb12_pm_end"
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:02:00.0", ATTR{power/control}="on", GOTO="mb12_pm_end"
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x14e4", ATTR{device}=="0x43a3|0x43ba", ATTR{power/control}="on", GOTO="mb12_pm_end"
+
+# Enable PCI runtime PM ("auto") on all other PCI devices.
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{power/control}="auto"
+
+LABEL="mb12_pm_end"

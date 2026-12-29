@@ -1,0 +1,290 @@
+#!/bin/sh
+# System-sleep hook for systemd-sleep and elogind on MacBook10,1.
+# Saves/restores LCD and keyboard backlights, stops/restarts Wi-Fi consumers,
+# unloads/reloads brcmfmac (with PCI remove/rescan fallback), rebinds applespi
+# if needed, and invokes /etc/macbook12-sleep/hook.local when executable.
+
+set -u
+
+PHASE="${1:-}"
+OP="${2:-suspend}"
+SLEEP_ACT="${SYSTEMD_SLEEP_ACTION:-}"
+STATE_DIR="/run/macbook12-sleep"
+LOCAL_HOOK="/etc/macbook12-sleep/hook.local"
+WIFI_RP_BDF="0000:00:1d.0"
+WIFI_BDF="0000:02:00.0"
+WIFI_SERVICES="owlyd wpa_supplicant iwd"
+
+log() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t macbook12-sleep "$*" 2>/dev/null || true
+	fi
+}
+
+find_lcd_backlight() {
+	for candidate in \
+		/sys/class/backlight/acpi_video0 \
+		/sys/class/backlight/intel_backlight \
+		/sys/class/backlight/gmux_backlight \
+		/sys/class/backlight/*
+	do
+		if [ -d "$candidate" ] && [ -r "$candidate/brightness" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_kbd_backlight() {
+	for candidate in \
+		/sys/class/leds/spi::kbd_backlight \
+		/sys/class/leds/smc::kbd_backlight
+	do
+		if [ -d "$candidate" ] && [ -r "$candidate/brightness" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_wifi_iface() {
+	for netdir in "/sys/bus/pci/devices/$WIFI_BDF/net/"*; do
+		if [ -d "$netdir" ]; then
+			printf '%s\n' "${netdir##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+wait_for_wifi_iface() {
+	tenths="$1"
+	i=0
+	while [ "$i" -lt "$tenths" ]; do
+		if find_wifi_iface >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.1 2>/dev/null || sleep 1
+		i=$(( i + 1 ))
+	done
+	find_wifi_iface >/dev/null 2>&1
+}
+
+lid_is_open() {
+	for f in /proc/acpi/button/lid/*/state; do
+		[ -r "$f" ] || continue
+		grep -q "closed" "$f" 2>/dev/null && return 1
+	done
+	return 0
+}
+
+save_backlight() {
+	bl_dir="$1"
+	state_file="$2"
+	[ -n "$bl_dir" ] && [ -r "$bl_dir/brightness" ] || return 0
+	cur=""
+	read -r cur < "$bl_dir/brightness" 2>/dev/null || true
+	printf '%s\n' "$cur" > "$state_file" 2>/dev/null || true
+	if [ -w "$bl_dir/brightness" ]; then
+		printf '0\n' > "$bl_dir/brightness" 2>/dev/null || true
+	fi
+}
+
+stop_wifi_consumers() {
+	# 1. NetworkManager
+	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && \
+	   systemctl is-active --quiet NetworkManager.service 2>/dev/null && \
+	   command -v nmcli >/dev/null 2>&1; then
+		if [ "$(nmcli radio wifi 2>/dev/null || echo disabled)" = "enabled" ]; then
+			printf '1\n' > "$STATE_DIR/nm_wifi"
+			nmcli radio wifi off >/dev/null 2>&1 || true
+		fi
+	fi
+
+	# 2. systemd standalone services (owlyd first; skip iwd/wpa_supplicant if NM active)
+	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+		nm_active=0
+		systemctl is-active --quiet NetworkManager.service 2>/dev/null && nm_active=1
+		for svc in $WIFI_SERVICES; do
+			if [ "$svc" != "owlyd" ] && [ "$nm_active" -eq 1 ]; then
+				continue
+			fi
+			if systemctl is-active --quiet "$svc.service" 2>/dev/null; then
+				printf '1\n' > "$STATE_DIR/sysd_$svc"
+				systemctl stop "$svc.service" 2>/dev/null || true
+			fi
+		done
+	fi
+
+	# 3. OpenRC services (owlyd first; avoids supervise-daemon --respawn-max exhaustion)
+	if [ ! -d /run/systemd/system ] && command -v rc-service >/dev/null 2>&1; then
+		for svc in $WIFI_SERVICES; do
+			if rc-service -q "$svc" status 2>/dev/null; then
+				printf '1\n' > "$STATE_DIR/openrc_$svc"
+				rc-service -q "$svc" stop 2>/dev/null || true
+			fi
+		done
+	fi
+}
+
+start_wifi_consumers() {
+	wifi_if=$(find_wifi_iface || echo "")
+
+	# 1. NetworkManager (handles interface hotplug natively)
+	if [ -f "$STATE_DIR/nm_wifi" ] && command -v nmcli >/dev/null 2>&1; then
+		nmcli radio wifi on >/dev/null 2>&1 || true
+	fi
+
+	if [ -z "$wifi_if" ]; then
+		had_consumer=0
+		[ -f "$STATE_DIR/mod_brcmfmac" ] && had_consumer=1
+		for svc in $WIFI_SERVICES; do
+			if [ -f "$STATE_DIR/sysd_$svc" ] || [ -f "$STATE_DIR/openrc_$svc" ]; then
+				had_consumer=1
+				break
+			fi
+		done
+		if [ "$had_consumer" -eq 1 ]; then
+			log "post-$OP: skipping Wi-Fi daemon restart because no wireless interface appeared"
+		fi
+		return 0
+	fi
+
+	# 2. systemd standalone services (wpa_supplicant/iwd first, owlyd last)
+	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+		for svc in $WIFI_SERVICES; do
+			[ "$svc" = "owlyd" ] && continue
+			if [ -f "$STATE_DIR/sysd_$svc" ]; then
+				systemctl start "$svc.service" 2>/dev/null || true
+			fi
+		done
+		if [ -f "$STATE_DIR/sysd_owlyd" ]; then
+			systemctl start owlyd.service 2>/dev/null || true
+		fi
+	fi
+
+	# 3. OpenRC services (wpa_supplicant/iwd first, dhcpcd -n, owlyd last)
+	if [ ! -d /run/systemd/system ] && command -v rc-service >/dev/null 2>&1; then
+		for svc in $WIFI_SERVICES; do
+			[ "$svc" = "owlyd" ] && continue
+			if [ -f "$STATE_DIR/openrc_$svc" ]; then
+				rc-service -q "$svc" start 2>/dev/null || true
+			fi
+		done
+		if rc-service -q dhcpcd status 2>/dev/null && \
+		   command -v dhcpcd >/dev/null 2>&1; then
+			dhcpcd -n "$wifi_if" >/dev/null 2>&1 || true
+		fi
+		if [ -f "$STATE_DIR/openrc_owlyd" ]; then
+			rc-service -q owlyd start 2>/dev/null || true
+		fi
+	fi
+}
+
+pre_sleep() {
+	if [ -x "$LOCAL_HOOK" ]; then
+		"$LOCAL_HOOK" pre "$OP" || true
+	fi
+
+	mkdir -p "$STATE_DIR"
+	log "pre-$OP (action=${SLEEP_ACT:-$OP}): quiescing backlights and Broadcom Wi-Fi"
+
+	lcd_bl=$(find_lcd_backlight || echo "")
+	save_backlight "$lcd_bl" "$STATE_DIR/lcd_brightness"
+
+	kbd_bl=$(find_kbd_backlight || echo "")
+	save_backlight "$kbd_bl" "$STATE_DIR/kbd_brightness"
+
+	stop_wifi_consumers
+
+	# Unload Broadcom BCM4350C2 Wi-Fi so macbook12_sleep.ko can put 02:00.0 & RP09 into D3/L23
+	if [ -d /sys/module/brcmfmac ]; then
+		printf '1\n' > "$STATE_DIR/mod_brcmfmac"
+		modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null || \
+			rmmod brcmfmac_wcc brcmfmac 2>/dev/null || true
+	fi
+}
+
+post_sleep() {
+	log "post-$OP (action=${SLEEP_ACT:-$OP}): restoring backlights, SPI input, and Broadcom Wi-Fi"
+
+	lcd_bl=$(find_lcd_backlight || echo "")
+	if [ -n "$lcd_bl" ] && [ -d "$lcd_bl" ]; then
+		if [ -w "$lcd_bl/bl_power" ]; then
+			printf '0\n' > "$lcd_bl/bl_power" 2>/dev/null || true
+		fi
+		saved_lcd=""
+		[ -r "$STATE_DIR/lcd_brightness" ] && read -r saved_lcd < "$STATE_DIR/lcd_brightness" 2>/dev/null || true
+		max_lcd=90
+		[ -r "$lcd_bl/max_brightness" ] && read -r max_lcd < "$lcd_bl/max_brightness" 2>/dev/null || true
+		case "$saved_lcd" in
+			''|*[!0-9]*) saved_lcd=$(( max_lcd / 2 )) ;;
+		esac
+		if lid_is_open && [ "$saved_lcd" -le 0 ]; then
+			saved_lcd=$(( max_lcd / 5 ))
+			[ "$saved_lcd" -lt 1 ] && saved_lcd=1
+		fi
+		if [ -w "$lcd_bl/brightness" ]; then
+			printf '%s\n' "$saved_lcd" > "$lcd_bl/brightness" 2>/dev/null || true
+		fi
+	fi
+
+	kbd_bl=$(find_kbd_backlight || echo "")
+	if [ -n "$kbd_bl" ] && [ -r "$STATE_DIR/kbd_brightness" ] && [ -w "$kbd_bl/brightness" ]; then
+		saved_kbd=""
+		read -r saved_kbd < "$STATE_DIR/kbd_brightness" 2>/dev/null || true
+		case "$saved_kbd" in
+			''|*[!0-9]*) ;;
+			*) printf '%s\n' "$saved_kbd" > "$kbd_bl/brightness" 2>/dev/null || true ;;
+		esac
+	fi
+
+	# Ensure applespi remains bound to spi-APP000D:00
+	if [ -d /sys/bus/spi/devices/spi-APP000D:00 ] && \
+	   [ ! -e /sys/bus/spi/devices/spi-APP000D:00/driver ] && \
+	   [ -w /sys/bus/spi/drivers/applespi/bind ]; then
+		log "post-$OP: rebinding spi-APP000D:00 to applespi"
+		printf 'spi-APP000D:00\n' > /sys/bus/spi/drivers/applespi/bind 2>/dev/null || true
+	fi
+
+	# Reload Broadcom Wi-Fi and wait up to 5s for PCIe netdev
+	if [ -f "$STATE_DIR/mod_brcmfmac" ] || \
+	   { [ -d "/sys/bus/pci/devices/$WIFI_BDF" ] && [ ! -e "/sys/bus/pci/devices/$WIFI_BDF/driver" ]; }; then
+		modprobe brcmfmac 2>/dev/null || true
+		if ! wait_for_wifi_iface 50; then
+			log "post-$OP: Wi-Fi netdev missing after modprobe; rescanning $WIFI_RP_BDF"
+			modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null || \
+				rmmod brcmfmac_wcc brcmfmac 2>/dev/null || true
+			if [ -w "/sys/bus/pci/devices/$WIFI_BDF/remove" ]; then
+				printf '1\n' > "/sys/bus/pci/devices/$WIFI_BDF/remove" 2>/dev/null || true
+			fi
+			if [ -w "/sys/bus/pci/devices/$WIFI_RP_BDF/rescan" ]; then
+				printf '1\n' > "/sys/bus/pci/devices/$WIFI_RP_BDF/rescan" 2>/dev/null || true
+			elif [ -w /sys/bus/pci/rescan ]; then
+				printf '1\n' > /sys/bus/pci/rescan 2>/dev/null || true
+			fi
+			modprobe brcmfmac 2>/dev/null || true
+			wait_for_wifi_iface 30 || true
+		fi
+	fi
+
+	start_wifi_consumers
+
+	rm -f "$STATE_DIR"/* 2>/dev/null || true
+
+	if [ -x "$LOCAL_HOOK" ]; then
+		"$LOCAL_HOOK" post "$OP" || true
+	fi
+
+	log "post-$OP: resume sequence complete"
+}
+
+case "$PHASE" in
+	pre)  pre_sleep ;;
+	post) post_sleep ;;
+	*)    exit 0 ;;
+esac
+
+exit 0

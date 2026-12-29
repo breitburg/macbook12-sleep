@@ -1,0 +1,13 @@
+# AKMBUILD for akms(8): rebuilt automatically, offline and sandboxed, for every
+# installed kernel (kernel-hooks runs `akms install all` on kernel updates).
+#
+# Uses only public mainline Linux headers (no private kernel tree headers), so
+# it builds cleanly across kernel upgrades without manual re-bundling.
+
+modname=macbook12-sleep
+modver=0.1.0
+built_modules="macbook12_sleep.ko"
+
+build() {
+	default_build
+}

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Optional local sleep hook: reconcile Sway outputs / clamshell state on resume.
+
+set -u
+
+PHASE="${1:-}"
+[ "$PHASE" = "post" ] || exit 0
+
+lid_is_open() {
+	for f in /proc/acpi/button/lid/*/state; do
+		[ -r "$f" ] || continue
+		grep -q "closed" "$f" 2>/dev/null && return 1
+	done
+	return 0
+}
+
+reconcile_sway_outputs() {
+	sock=""
+	for candidate in /run/user/*/sway-ipc.*.sock; do
+		[ -S "$candidate" ] || continue
+		sock="$candidate"
+		break
+	done
+	[ -n "$sock" ] || return 0
+
+	uid_dir=$(dirname "$sock")
+	uid=$(basename "$uid_dir")
+	user_entry=$(awk -F: -v u="$uid" '$3 == u { print $1 ":" $6; exit }' /etc/passwd 2>/dev/null)
+	[ -n "$user_entry" ] || return 0
+	sway_user=${user_entry%%:*}
+	sway_home=${user_entry#*:}
+
+	if [ -x "$sway_home/.local/bin/clamshell" ]; then
+		su "$sway_user" -s /bin/sh -c "SWAYSOCK='$sock' '$sway_home/.local/bin/clamshell'" >/dev/null 2>&1 || true
+	elif lid_is_open && command -v swaymsg >/dev/null 2>&1; then
+		su "$sway_user" -s /bin/sh -c "SWAYSOCK='$sock' swaymsg -q output eDP-1 enable" >/dev/null 2>&1 || true
+	fi
+}
+
+reconcile_sway_outputs
+exit 0

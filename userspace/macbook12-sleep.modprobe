@@ -1,0 +1,2 @@
+# Enable snd_hda_intel runtime power management so HDEF enters D3hot when idle
+options snd_hda_intel power_save=1 power_save_controller=Y

@@ -1,0 +1,2 @@
+# Auto-load macbook12_sleep on boot (systemd-modules-load & OpenRC modules)
+macbook12_sleep

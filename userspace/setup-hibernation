@@ -1,0 +1,205 @@
+#!/bin/sh
+# Hibernation swap configurator for MacBook10,1.
+#
+# 1. Reuses an existing active swap partition if its size >= physical RAM.
+# 2. Otherwise creates/reuses /swapfile.hibernate (RAM + 1 GiB) using
+#    btrfs mkswapfile on btrfs or non-sparse dd + mkswap on ext4/xfs.
+# 3. Resolves block device UUID, major:minor, and PAGE_SIZE resume_offset,
+#    writes /etc/macbook12-sleep/hibernate.conf, and updates /etc/fstab.
+
+set -eu
+
+CONF_DIR="/etc/macbook12-sleep"
+CONF_FILE="$CONF_DIR/hibernate.conf"
+SWAPFILE="${HIBERNATE_SWAPFILE:-/swapfile.hibernate}"
+OFFSET_BIN="/usr/lib/macbook12-sleep/swap-offset"
+
+get_uuid() {
+	dev="$1"
+	uuid=""
+	if command -v blkid >/dev/null 2>&1; then
+		uuid=$(blkid "$dev" 2>/dev/null | sed -n 's/.* UUID="\([^"]*\)".*/\1/p' | head -n 1)
+	fi
+	printf '%s' "$uuid"
+}
+
+get_majmin() {
+	dev="$1"
+	# Works identically on GNU coreutils stat and BusyBox stat
+	set -- $(stat -Lc "0x%t 0x%T" "$dev")
+	printf '%d:%d' "$1" "$2"
+}
+
+RAM_KB=$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo)
+if [ -z "$RAM_KB" ] || [ "$RAM_KB" -le 0 ]; then
+	echo "error: unable to determine MemTotal from /proc/meminfo" >&2
+	exit 1
+fi
+
+# Target swap size = RAM + 1 GiB, rounded up to whole GiB (e.g. 8 GB RAM -> 9 GiB)
+RAM_MIB=$(( (RAM_KB + 1023) / 1024 ))
+TARGET_GIB=$(( (RAM_MIB + 1024 + 1023) / 1024 ))
+TARGET_MIB=$(( TARGET_GIB * 1024 ))
+MIN_SWAP_KB=$RAM_KB
+
+install -d -m 0755 "$CONF_DIR"
+
+# 1. Check if an active swap partition >= MemTotal already exists
+EXISTING_PART=$(awk -v min="$MIN_SWAP_KB" 'NR > 1 && $2 == "partition" && $3 >= min { print $1; exit }' /proc/swaps 2>/dev/null || echo "")
+
+if [ -n "$EXISTING_PART" ] && [ -b "$EXISTING_PART" ]; then
+	RESUME_DEV="$EXISTING_PART"
+	RESUME_MAJMIN=$(get_majmin "$RESUME_DEV")
+	RESUME_UUID=$(get_uuid "$RESUME_DEV")
+	cat > "$CONF_FILE" << EOF
+HIBERNATE_ENABLED=1
+SWAP_TYPE=partition
+SWAP_PATH=$RESUME_DEV
+SWAPFILE_CREATED=0
+RESUME_DEV=$RESUME_DEV
+RESUME_MAJMIN=$RESUME_MAJMIN
+RESUME_UUID=$RESUME_UUID
+RESUME_OFFSET=
+EOF
+	echo "Using existing swap partition $RESUME_DEV (UUID=${RESUME_UUID:-none}, $RESUME_MAJMIN) for hibernation"
+	exit 0
+fi
+
+# 2. Otherwise provision or reuse $SWAPFILE on its containing filesystem
+SWAP_DIR=$(dirname "$SWAPFILE")
+ROOT_DEV=$(df -Pk "$SWAP_DIR" | awk 'NR == 2 { print $1 }')
+if { [ -z "$ROOT_DEV" ] || [ ! -b "$ROOT_DEV" ]; } && command -v findmnt >/dev/null 2>&1; then
+	ROOT_DEV=$(findmnt -no SOURCE -T "$SWAP_DIR" 2>/dev/null | sed 's/\[.*\]$//' | head -n 1)
+fi
+FREE_KB=$(df -Pk "$SWAP_DIR" | awk 'NR == 2 { print $4 }')
+SWAP_MNT=$(df -P "$SWAP_DIR" | awk 'NR == 2 { print $6 }')
+ROOT_FSTYPE=$(awk -v m="$SWAP_MNT" '$2 == m { ft=$3 } END { print ft }' /proc/mounts)
+
+if [ -z "$ROOT_DEV" ] || [ ! -b "$ROOT_DEV" ]; then
+	echo "error: could not resolve block device for $SWAP_DIR (got '$ROOT_DEV')" >&2
+	exit 1
+fi
+
+NEED_CREATE=1
+CREATED_BY_US=0
+if [ -f "$CONF_FILE" ]; then
+	if grep -q '^SWAPFILE_CREATED=1$' "$CONF_FILE" 2>/dev/null; then
+		CREATED_BY_US=1
+	fi
+fi
+
+if [ -f "$SWAPFILE" ]; then
+	CUR_BYTES=$(stat -Lc "%s" "$SWAPFILE" 2>/dev/null || echo 0)
+	MIN_BYTES=$(( MIN_SWAP_KB * 1024 ))
+	if [ "$CUR_BYTES" -ge "$MIN_BYTES" ]; then
+		NEED_CREATE=0
+		echo "Reusing existing hibernation swapfile $SWAPFILE ($(( CUR_BYTES / 1024 / 1024 )) MiB)"
+	fi
+fi
+
+if [ "$NEED_CREATE" -eq 1 ]; then
+	REQUIRED_FREE_KB=$(( TARGET_MIB * 1024 + 2097152 ))
+	if [ "$FREE_KB" -lt "$REQUIRED_FREE_KB" ]; then
+		echo "error: insufficient free space on $ROOT_DEV for ${TARGET_GIB} GiB swapfile (${FREE_KB} KiB free)" >&2
+		exit 1
+	fi
+
+	if awk -v f="$SWAPFILE" 'NR > 1 && $1 == f { found=1 } END { exit !found }' /proc/swaps 2>/dev/null; then
+		swapoff "$SWAPFILE"
+	fi
+	rm -f "$SWAPFILE"
+
+	echo "Allocating ${TARGET_GIB} GiB non-sparse hibernation swapfile at $SWAPFILE ($ROOT_FSTYPE on $ROOT_DEV)..."
+	umask 077
+	if [ "$ROOT_FSTYPE" = "btrfs" ]; then
+		if ! command -v btrfs >/dev/null 2>&1; then
+			echo "error: btrfs-progs required to create swapfile on btrfs" >&2
+			exit 1
+		fi
+		btrfs filesystem mkswapfile --size "${TARGET_MIB}m" "$SWAPFILE"
+	else
+		dd if=/dev/zero of="$SWAPFILE" bs=1M count="$TARGET_MIB" conv=fsync
+		chmod 0600 "$SWAPFILE"
+		mkswap -L MB12HIBER "$SWAPFILE" >/dev/null
+	fi
+	CREATED_BY_US=1
+fi
+
+chmod 0600 "$SWAPFILE"
+
+# Activate swapfile at default (auto) priority so normal swapping prefers existing swap partitions
+SWAP_STATE=$(awk -v f="$SWAPFILE" '
+	NR > 1 && $1 == f {
+		if ($5 >= 0 && $4 == 0) print "repri"
+		else print "active"
+		found = 1
+		exit
+	}
+	END { if (!found) print "inactive" }
+' /proc/swaps 2>/dev/null || echo "inactive")
+
+case "$SWAP_STATE" in
+	inactive)
+		swapon "$SWAPFILE"
+		;;
+	repri)
+		if swapoff "$SWAPFILE" 2>/dev/null; then
+			swapon "$SWAPFILE"
+		fi
+		;;
+esac
+
+# Resolve physical PAGE_SIZE resume_offset
+if [ "$ROOT_FSTYPE" = "btrfs" ]; then
+	RESUME_OFFSET=$(btrfs inspect-internal map-swapfile -r "$SWAPFILE")
+else
+	if [ ! -x "$OFFSET_BIN" ]; then
+		echo "error: missing $OFFSET_BIN helper" >&2
+		exit 1
+	fi
+	RESUME_OFFSET=$("$OFFSET_BIN" "$SWAPFILE")
+fi
+
+case "$RESUME_OFFSET" in
+	''|*[!0-9]*)
+		echo "error: invalid resume_offset '$RESUME_OFFSET' for $SWAPFILE" >&2
+		exit 1
+		;;
+esac
+
+# Persist swapfile in /etc/fstab idempotently without pri=
+if [ -f /etc/fstab ]; then
+	if ! awk -v f="$SWAPFILE" '$1 == f && $1 !~ /^#/ { found=1 } END { exit !found }' /etc/fstab; then
+		printf '%s\tnone\tswap\tsw\t0 0\n' "$SWAPFILE" >> /etc/fstab
+	elif awk -v f="$SWAPFILE" '$1 == f && $1 !~ /^#/ && $4 ~ /(^|,)pri=/ { found=1 } END { exit !found }' /etc/fstab; then
+		fstab_tmp=$(mktemp)
+		if awk -v f="$SWAPFILE" '
+			$1 == f && $1 !~ /^#/ && $4 ~ /(^|,)pri=/ {
+				printf "%s\tnone\tswap\tsw\t0 0\n", f
+				next
+			}
+			{ print }
+		' /etc/fstab > "$fstab_tmp"; then
+			cat "$fstab_tmp" > /etc/fstab
+		fi
+		rm -f "$fstab_tmp"
+	fi
+fi
+
+RESUME_DEV="$ROOT_DEV"
+RESUME_MAJMIN=$(get_majmin "$RESUME_DEV")
+RESUME_UUID=$(get_uuid "$RESUME_DEV")
+
+cat > "$CONF_FILE" << EOF
+HIBERNATE_ENABLED=1
+SWAP_TYPE=file
+SWAP_PATH=$SWAPFILE
+SWAPFILE_CREATED=$CREATED_BY_US
+RESUME_DEV=$RESUME_DEV
+RESUME_MAJMIN=$RESUME_MAJMIN
+RESUME_UUID=$RESUME_UUID
+RESUME_OFFSET=$RESUME_OFFSET
+EOF
+
+echo "Configured hibernation swapfile $SWAPFILE (dev=$RESUME_DEV maj:min=$RESUME_MAJMIN uuid=${RESUME_UUID:-none} resume_offset=$RESUME_OFFSET)"
+exit 0

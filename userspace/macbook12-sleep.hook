@@ -1,8 +1,9 @@
 #!/bin/sh
 # System-sleep hook for systemd-sleep and elogind on MacBook10,1.
-# Saves/restores LCD and keyboard backlights, stops/restarts Wi-Fi consumers,
-# unloads/reloads brcmfmac (with PCI remove/rescan fallback), rebinds applespi
-# if needed, and invokes /etc/macbook12-sleep/hook.local when executable.
+# Locks active graphical sessions before sleep/hibernation, saves/restores LCD
+# and keyboard backlights, stops/restarts Wi-Fi consumers, unloads/reloads
+# brcmfmac (with PCI remove/rescan fallback), rebinds applespi if needed, and
+# invokes /etc/macbook12-sleep/hook.local when executable.
 
 set -u
 
@@ -14,6 +15,8 @@ LOCAL_HOOK="/etc/macbook12-sleep/hook.local"
 WIFI_RP_BDF="0000:00:1d.0"
 WIFI_BDF="0000:02:00.0"
 WIFI_SERVICES="owlyd wpa_supplicant iwd"
+LOCKER_PROCS="swaylock waylock hyprlock gtklock kscreenlocker_g i3lock xsecurelock slock xlock"
+DE_SHELL_PROCS="gnome-shell plasmashell cinnamon mate-session xfce4-session lxqt-session"
 
 log() {
 	if command -v logger >/dev/null 2>&1; then
@@ -183,10 +186,300 @@ start_wifi_consumers() {
 	fi
 }
 
+run_with_timeout() {
+	secs="$1"
+	shift
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$secs" "$@"
+	else
+		"$@"
+	fi
+}
+
+user_has_proc() {
+	uid="$1"
+	shift
+	command -v pgrep >/dev/null 2>&1 || return 1
+	for proc in "$@"; do
+		if pgrep -u "$uid" -x "$proc" >/dev/null 2>&1; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+wait_for_ready_file() {
+	ready="$1"
+	i=0
+	while [ "$i" -lt 30 ]; do
+		[ -s "$ready" ] && return 0
+		sleep 0.1 2>/dev/null || sleep 1
+		i=$(( i + 1 ))
+	done
+	return 1
+}
+
+wait_for_locker_proc() {
+	uid="$1"
+	proc="$2"
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if user_has_proc "$uid" "$proc"; then
+			sleep 0.3 2>/dev/null || sleep 1
+			return 0
+		fi
+		sleep 0.1 2>/dev/null || sleep 1
+		i=$(( i + 1 ))
+	done
+	return 1
+}
+
+find_sway_sock() {
+	uid="$1"
+	for candidate in "/run/user/$uid"/sway-ipc."$uid".*.sock "/run/user/$uid"/sway-ipc.*.sock; do
+		[ -S "$candidate" ] || continue
+		sock_base=$(basename "$candidate")
+		sock_pid=${sock_base#sway-ipc.*.}
+		sock_pid=${sock_pid%.sock}
+		case "$sock_pid" in
+			''|*[!0-9]*) ;;
+			*) [ -d "/proc/$sock_pid" ] || continue ;;
+		esac
+		printf '%s\n' "$candidate"
+		return 0
+	done
+	return 1
+}
+
+find_wayland_display() {
+	uid="$1"
+	for ws in "/run/user/$uid"/wayland-*; do
+		[ -S "$ws" ] || continue
+		printf '%s\n' "$(basename "$ws")"
+		return 0
+	done
+	return 1
+}
+
+lock_wayland_user() {
+	user="$1"
+	uid="$2"
+	gid="$3"
+	user_home="$4"
+
+	sway_sock=$(find_sway_sock "$uid" || echo "")
+	wayland_disp=$(find_wayland_display "$uid" || echo "")
+	[ -n "$sway_sock" ] || [ -n "$wayland_disp" ] || return 1
+
+	if command -v swaylock >/dev/null 2>&1; then
+		lock_args=""
+		if [ ! -r "$user_home/.config/swaylock/config" ] && [ ! -r /etc/swaylock/config ]; then
+			lock_args="-c 000000 -e"
+		fi
+		has_ready_fd=0
+		if swaylock --help 2>&1 | grep -q -- '--ready-fd'; then
+			has_ready_fd=1
+		fi
+
+		if [ -n "$sway_sock" ] && command -v swaymsg >/dev/null 2>&1; then
+			if [ "$has_ready_fd" -eq 1 ]; then
+				ready=$(su "$user" -s /bin/sh -c "mktemp '/run/user/$uid/macbook12-lock.XXXXXX'" 2>/dev/null || echo "")
+				if [ -n "$ready" ]; then
+					if run_with_timeout 5 su "$user" -s /bin/sh -c \
+						"swaymsg -q -s '$sway_sock' -- \"exec swaylock $lock_args -R 3 3>'$ready'\"" >/dev/null 2>&1; then
+						if wait_for_ready_file "$ready" || user_has_proc "$uid" swaylock; then
+							rm -f "$ready"
+							return 0
+						fi
+					fi
+					rm -f "$ready"
+				fi
+			elif run_with_timeout 5 su "$user" -s /bin/sh -c \
+				"swaymsg -q -s '$sway_sock' -- 'exec swaylock $lock_args'" >/dev/null 2>&1; then
+				wait_for_locker_proc "$uid" swaylock && return 0
+			fi
+		fi
+
+		if [ -n "$wayland_disp" ]; then
+			if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+				if [ "$has_ready_fd" -eq 1 ]; then
+					ready=$(su "$user" -s /bin/sh -c "mktemp '/run/user/$uid/macbook12-lock.XXXXXX'" 2>/dev/null || echo "")
+					if [ -n "$ready" ]; then
+						if systemd-run --quiet --no-block --uid="$uid" --gid="$gid" \
+							--setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
+							--setenv="WAYLAND_DISPLAY=$wayland_disp" \
+							--setenv="HOME=$user_home" \
+							/bin/sh -c "exec swaylock $lock_args -R 3 3>'$ready'" >/dev/null 2>&1; then
+							if wait_for_ready_file "$ready" || user_has_proc "$uid" swaylock; then
+								rm -f "$ready"
+								return 0
+							fi
+						fi
+						rm -f "$ready"
+					fi
+				elif systemd-run --quiet --no-block --uid="$uid" --gid="$gid" \
+					--setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
+					--setenv="WAYLAND_DISPLAY=$wayland_disp" \
+					--setenv="HOME=$user_home" \
+					/bin/sh -c "exec swaylock $lock_args" >/dev/null 2>&1; then
+					wait_for_locker_proc "$uid" swaylock && return 0
+				fi
+			else
+				if run_with_timeout 5 su "$user" -s /bin/sh -c \
+					"XDG_RUNTIME_DIR='/run/user/$uid' WAYLAND_DISPLAY='$wayland_disp' swaylock -f $lock_args </dev/null >/dev/null 2>&1"; then
+					return 0
+				fi
+			fi
+		fi
+		return 1
+	fi
+
+	for locker in waylock gtklock hyprlock; do
+		command -v "$locker" >/dev/null 2>&1 || continue
+		if [ -n "$sway_sock" ] && command -v swaymsg >/dev/null 2>&1; then
+			if run_with_timeout 5 su "$user" -s /bin/sh -c \
+				"swaymsg -q -s '$sway_sock' -- 'exec $locker'" >/dev/null 2>&1; then
+				wait_for_locker_proc "$uid" "$locker" && return 0
+			fi
+		fi
+		[ -n "$wayland_disp" ] || return 1
+		if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+			if systemd-run --quiet --no-block --uid="$uid" --gid="$gid" \
+				--setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
+				--setenv="WAYLAND_DISPLAY=$wayland_disp" \
+				--setenv="HOME=$user_home" \
+				"$locker" >/dev/null 2>&1; then
+				wait_for_locker_proc "$uid" "$locker" && return 0
+			fi
+		else
+			case "$locker" in
+				waylock)
+					run_with_timeout 5 su "$user" -s /bin/sh -c \
+						"XDG_RUNTIME_DIR='/run/user/$uid' WAYLAND_DISPLAY='$wayland_disp' waylock -fork-on-lock </dev/null >/dev/null 2>&1" && return 0
+					;;
+				gtklock)
+					run_with_timeout 5 su "$user" -s /bin/sh -c \
+						"XDG_RUNTIME_DIR='/run/user/$uid' WAYLAND_DISPLAY='$wayland_disp' gtklock -d </dev/null >/dev/null 2>&1" && return 0
+					;;
+				hyprlock)
+					su "$user" -s /bin/sh -c \
+						"XDG_RUNTIME_DIR='/run/user/$uid' WAYLAND_DISPLAY='$wayland_disp' setsid hyprlock </dev/null >/dev/null 2>&1 &" >/dev/null 2>&1 || true
+					wait_for_locker_proc "$uid" hyprlock && return 0
+					;;
+			esac
+		fi
+		return 1
+	done
+
+	return 1
+}
+
+lock_x11_user() {
+	user="$1"
+	uid="$2"
+	gid="$3"
+	user_home="$4"
+
+	command -v loginctl >/dev/null 2>&1 || return 1
+	x_disp=""
+	for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$uid" '$2 == u { print $1 }'); do
+		stype=$(loginctl show-session "$sid" -p Type 2>/dev/null | sed -n 's/^Type=//p')
+		[ "$stype" = "x11" ] || continue
+		sdisp=$(loginctl show-session "$sid" -p Display 2>/dev/null | sed -n 's/^Display=//p')
+		if [ -n "$sdisp" ]; then
+			x_disp="$sdisp"
+			break
+		fi
+	done
+	[ -n "$x_disp" ] || return 1
+
+	for locker in i3lock slock xlock; do
+		command -v "$locker" >/dev/null 2>&1 || continue
+		if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+			if [ "$locker" = "i3lock" ]; then
+				systemd-run --quiet --no-block --uid="$uid" --gid="$gid" \
+					--setenv="DISPLAY=$x_disp" --setenv="HOME=$user_home" \
+					i3lock -n -c 000000 >/dev/null 2>&1 && wait_for_locker_proc "$uid" i3lock && return 0
+			else
+				systemd-run --quiet --no-block --uid="$uid" --gid="$gid" \
+					--setenv="DISPLAY=$x_disp" --setenv="HOME=$user_home" \
+					"$locker" >/dev/null 2>&1 && wait_for_locker_proc "$uid" "$locker" && return 0
+			fi
+		else
+			if [ "$locker" = "i3lock" ]; then
+				run_with_timeout 5 su "$user" -s /bin/sh -c \
+					"DISPLAY='$x_disp' i3lock -c 000000 </dev/null >/dev/null 2>&1" && return 0
+			else
+				su "$user" -s /bin/sh -c \
+					"DISPLAY='$x_disp' setsid '$locker' </dev/null >/dev/null 2>&1 &" >/dev/null 2>&1 || true
+				wait_for_locker_proc "$uid" "$locker" && return 0
+			fi
+		fi
+		return 1
+	done
+
+	if command -v xdg-screensaver >/dev/null 2>&1; then
+		run_with_timeout 5 su "$user" -s /bin/sh -c \
+			"DISPLAY='$x_disp' xdg-screensaver lock </dev/null >/dev/null 2>&1" && return 0
+	fi
+	return 1
+}
+
+lock_sessions() {
+	# 1. Notify logind/elogind listeners (DEs and swayidle lock handlers).
+	if command -v loginctl >/dev/null 2>&1; then
+		loginctl lock-sessions >/dev/null 2>&1 || true
+		if command -v pgrep >/dev/null 2>&1 && pgrep -x swayidle >/dev/null 2>&1; then
+			sleep 0.3 2>/dev/null || sleep 1
+		fi
+	fi
+
+	# 2. Directly lock sessions that have neither a DE shell nor an active locker.
+	for run_dir in /run/user/*; do
+		[ -d "$run_dir" ] || continue
+		uid=$(basename "$run_dir")
+		case "$uid" in
+			''|*[!0-9]*) continue ;;
+		esac
+		[ "$uid" -eq 0 ] && continue
+
+		passwd_entry=$(awk -F: -v u="$uid" '$3 == u { print $1 ":" $4 ":" $6 ":" $7; exit }' /etc/passwd 2>/dev/null || true)
+		[ -n "$passwd_entry" ] || continue
+		IFS=: read -r user gid user_home user_shell <<EOF
+$passwd_entry
+EOF
+		[ -n "$user" ] && [ -n "$gid" ] && [ -n "$user_home" ] || continue
+
+		case "$user" in
+			greetd|gdm|sddm|lightdm|_gdm|Debian-gdm) continue ;;
+		esac
+		case "$user_shell" in
+			*/nologin|*/false) continue ;;
+		esac
+
+		# shellcheck disable=SC2086
+		if user_has_proc "$uid" $LOCKER_PROCS; then
+			continue
+		fi
+		# shellcheck disable=SC2086
+		if user_has_proc "$uid" $DE_SHELL_PROCS; then
+			continue
+		fi
+
+		if lock_wayland_user "$user" "$uid" "$gid" "$user_home"; then
+			log "pre-$OP: locked Wayland session for $user (uid=$uid)"
+		elif lock_x11_user "$user" "$uid" "$gid" "$user_home"; then
+			log "pre-$OP: locked X11 session for $user (uid=$uid)"
+		fi
+	done
+}
+
 pre_sleep() {
 	if [ -x "$LOCAL_HOOK" ]; then
 		"$LOCAL_HOOK" pre "$OP" || true
 	fi
+
+	lock_sessions
 
 	mkdir -p "$STATE_DIR"
 	log "pre-$OP (action=${SLEEP_ACT:-$OP}): quiescing backlights and Broadcom Wi-Fi"
